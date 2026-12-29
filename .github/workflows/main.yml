@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, sync-fix]
   pull_request:
   workflow_dispatch:
 
@@ -36,6 +36,12 @@ jobs:
         printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=balatro-steam\nkeyPassword=%s\n' \
           "$RUNNER_TEMP/balatro-steam.jks" "$PASSWORD" "$PASSWORD" > "$RUNNER_TEMP/signing.properties"
         echo "BALATRO_SIGNING_PROPERTIES=$RUNNER_TEMP/signing.properties" >> "$GITHUB_ENV"
+    # Keep one debug key across builds so new versions install over old ones.
+    - name: Reuse debug key
+      uses: actions/cache@v4
+      with:
+        path: ~/.android/debug.keystore
+        key: syncfix-debug-keystore-v1
     - name: Build
       run: bash ./gradlew :app:assembleNormalNoRecordDebug
     - name: Upload APK

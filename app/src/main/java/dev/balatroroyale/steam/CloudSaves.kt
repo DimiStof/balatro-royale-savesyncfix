@@ -8,8 +8,16 @@ import android.os.Build
 import android.util.Log
 import dev.balatroroyale.Game
 import dev.balatroroyale.Mods
+import com.google.protobuf.ByteString
 import `in`.dragonbra.javasteam.enums.EResult
+import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesCloudSteamclient.CCloud_BeginAppUploadBatch_Request
+import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesCloudSteamclient.CCloud_ClientBeginFileUpload_Request
+import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesCloudSteamclient.CCloud_ClientCommitFileUpload_Request
+import `in`.dragonbra.javasteam.rpc.service.Cloud
+import `in`.dragonbra.javasteam.steam.handlers.steamcloud.FileUploadInfo
+import `in`.dragonbra.javasteam.steam.handlers.steamunifiedmessages.SteamUnifiedMessages
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -275,40 +283,65 @@ object CloudSaves {
         val appId = Game.STEAM_APP_ID
         val buildId = runCatching { cloud.getAppFileListChange(appId).await().appBuildIDHwm }.getOrDefault(0L)
 
-        val batch = cloud.beginAppUploadBatch(
-            appId = appId,
-            machineName = "${Build.MANUFACTURER} ${Build.MODEL}",
-            filesToUpload = files.keys.toList(),
-            filesToDelete = emptyList(),
-            clientId = Random.nextLong(),
-            appBuildId = buildId,
+        // Called directly: JavaSteam's wrappers drop Steam's result code, so a
+        // refusal would look like an empty success.
+        val begun = rawCloud().beginAppUploadBatch(
+            CCloud_BeginAppUploadBatch_Request.newBuilder()
+                .setAppid(appId)
+                .setMachineName("${Build.MANUFACTURER} ${Build.MODEL}")
+                .addAllFilesToUpload(files.keys)
+                .setClientId(Random.nextLong(1, Long.MAX_VALUE))
+                .setAppBuildId(buildId)
+                .build()
         ).await()
+        requireOk("start the upload batch", begun.result)
+        val batchId = begun.body.batchId
 
         var ok = false
         try {
-            for ((name, bytes) in files) uploadOne(name, bytes, batch.batchID)
+            for ((name, bytes) in files) uploadOne(name, bytes, batchId)
             ok = true
         } finally {
             runCatching {
-                cloud.completeAppUploadBatch(appId, batch.batchID, if (ok) EResult.OK else EResult.Fail).await()
+                cloud.completeAppUploadBatch(appId, batchId, if (ok) EResult.OK else EResult.Fail).await()
             }
         }
+
+        // Never record a file as synced unless Steam now lists these exact bytes:
+        // a wrong base would let the next pull overwrite this device's progress.
+        var missing = files.keys.toList()
+        for (attempt in 1..4) {
+            val listed = listRemote().associate { it.name to it.sha }
+            missing = files.filter { (name, bytes) -> listed[name] != sha1Hex(bytes) }.keys.toList()
+            if (missing.isEmpty()) return
+            delay(1_500)
+        }
+        throw SteamException("Steam accepted the upload but still lists the old copy of ${missing.joinToString()}")
     }
 
     private suspend fun uploadOne(name: String, bytes: ByteArray, batchId: Long) {
-        val cloud = SteamSession.cloud()
+        val cloud = rawCloud()
         val appId = Game.STEAM_APP_ID
         val sha = sha1(bytes)
-        val info = cloud.beginFileUpload(
-            appId = appId,
-            fileSize = bytes.size,
-            rawFileSize = bytes.size,
-            fileSha = sha,
-            timestamp = Date(),
-            filename = name,
-            canEncrypt = false,
-            uploadBatchId = batchId,
+        val begun = cloud.clientBeginFileUpload(
+            CCloud_ClientBeginFileUpload_Request.newBuilder()
+                .setAppid(appId)
+                .setFileSize(bytes.size)
+                .setRawFileSize(bytes.size)
+                .setFileSha(ByteString.copyFrom(sha))
+                .setTimeStamp(System.currentTimeMillis() / 1000L)
+                .setFilename(name)
+                .setPlatformsToSync(-1) // all platforms
+                .setCellId(SteamSession.requireClient().cellID ?: 0)
+                .setCanEncrypt(false)
+                .setIsSharedFile(false)
+                .setUploadBatchId(batchId)
+                .build()
         ).await()
+        requireOk("start uploading $name", begun.result)
+        val info = FileUploadInfo(begun.body)
+        // Steam already holds these exact bytes: nothing to send or commit.
+        if (info.blockRequests.isEmpty()) return
 
         var transferred = false
         try {
@@ -330,10 +363,31 @@ object CloudSaves {
             }
             transferred = true
         } finally {
-            val committed = runCatching { cloud.commitFileUpload(transferred, appId, sha, name).await() }
-                .getOrDefault(false)
-            if (transferred && !committed) throw SteamException("Steam did not commit $name")
+            val commit = runCatching {
+                cloud.clientCommitFileUpload(
+                    CCloud_ClientCommitFileUpload_Request.newBuilder()
+                        .setTransferSucceeded(transferred)
+                        .setAppid(appId)
+                        .setFileSha(ByteString.copyFrom(sha))
+                        .setFilename(name)
+                        .build()
+                ).await()
+            }
+            if (transferred) {
+                val res = commit.getOrElse { throw SteamException("No answer from Steam committing $name: $it", cause = it) }
+                requireOk("commit $name", res.result)
+                if (!res.body.fileCommitted) {
+                    throw SteamException("Steam did not commit $name (${bytes.size} bytes, ${info.blockRequests.size} blocks sent)")
+                }
+            }
         }
+    }
+
+    private fun rawCloud(): Cloud = SteamSession.requireClient()
+        .getHandler(SteamUnifiedMessages::class.java)!!.createService(Cloud::class.java)
+
+    private fun requireOk(what: String, result: EResult) {
+        if (result != EResult.OK) throw SteamException("Steam refused to $what: $result", result)
     }
 
     private fun http() = SteamSession.requireClient().configuration.httpClient
