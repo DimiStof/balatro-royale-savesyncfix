@@ -286,7 +286,9 @@ object SteamSession {
     fun cloud(): SteamCloud = requireClient().getHandler(SteamCloud::class.java)
         ?: throw SteamException("Steam Cloud handler unavailable")
 
-    suspend fun disconnect() = withContext(Dispatchers.IO) { lock.withLock { disconnectLocked() } }
+    suspend fun disconnect() = withContext(Dispatchers.IO) {
+        CloudSaves.whenIdle { lock.withLock { disconnectLocked() } }
+    }
 
     private fun disconnectLocked() {
         runCatching { client?.disconnect() }

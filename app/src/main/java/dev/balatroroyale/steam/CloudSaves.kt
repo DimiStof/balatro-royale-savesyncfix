@@ -13,15 +13,19 @@ import `in`.dragonbra.javasteam.enums.EResult
 import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesCloudSteamclient.CCloud_BeginAppUploadBatch_Request
 import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesCloudSteamclient.CCloud_ClientBeginFileUpload_Request
 import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesCloudSteamclient.CCloud_ClientCommitFileUpload_Request
+import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesCloudSteamclient.CCloud_ClientFileDownload_Request
 import `in`.dragonbra.javasteam.rpc.service.Cloud
+import `in`.dragonbra.javasteam.steam.handlers.steamcloud.FileDownloadInfo
 import `in`.dragonbra.javasteam.steam.handlers.steamcloud.FileUploadInfo
 import `in`.dragonbra.javasteam.steam.handlers.steamunifiedmessages.SteamUnifiedMessages
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -217,18 +221,21 @@ object CloudSaves {
         for ((rel, _, sha) in changed) {
             val rf = remote[rel] ?: continue
             if (rf.sha != state.base[rel] && rf.sha != sha) {
-                val cloudBytes = runCatching { download(rf.name) }.getOrNull()
+                // If it can't be read, stop: never replace a cloud copy we couldn't back up.
+                val cloudBytes = download(rf.name)
                 val baseBytes = baseCopy(ctx, rel, state.base[rel])
-                val real = cloudBytes == null || (!SaveContent.same(cloudBytes, bytesOf(changed, rel)) &&
-                    (baseBytes == null || !SaveContent.same(cloudBytes, baseBytes)))
+                val real = !SaveContent.same(cloudBytes, bytesOf(changed, rel)) &&
+                    (baseBytes == null || !SaveContent.same(cloudBytes, baseBytes))
                 if (real) {
                     conflicts++
-                    cloudBytes?.let { backup(ctx, rel, it, "cloud") }
+                    backup(ctx, rel, cloudBytes, "cloud")
                 }
             }
         }
 
-        upload(changed.associate { (rel, bytes, _) -> remoteNameFor(rel, state) to bytes })
+        // Files Steam already lists with these exact bytes need no upload.
+        val toSend = changed.filter { (rel, _, sha) -> remote[rel]?.sha != sha }
+        if (toSend.isNotEmpty()) upload(toSend.associate { (rel, bytes, _) -> remoteNameFor(rel, state) to bytes })
         SyncLog.add(ctx, *changed.map { (rel, _, sha) ->
             "push  $rel  uploaded  device=${SyncLog.short(sha)} base=${SyncLog.short(state.base[rel])} " +
                 "cloud before=${SyncLog.short(remote[rel]?.sha)}"
@@ -253,7 +260,15 @@ object CloudSaves {
     }
 
     private suspend fun download(name: String): ByteArray {
-        val info = SteamSession.cloud().clientFileDownload(Game.STEAM_APP_ID, name).await()
+        val reply = rawCloud().clientFileDownload(
+            CCloud_ClientFileDownload_Request.newBuilder()
+                .setAppid(Game.STEAM_APP_ID)
+                .setFilename(name)
+                .setRealm(1) // SteamGlobal
+                .build()
+        ).await()
+        requireOk("download $name", reply.result)
+        val info = FileDownloadInfo(reply.body)
         if (info.encrypted) throw SteamException("$name is stored encrypted")
         if (info.urlHost.isEmpty()) throw SteamException("Steam returned no download URL for $name")
 
@@ -299,11 +314,17 @@ object CloudSaves {
 
         var ok = false
         try {
-            for ((name, bytes) in files) uploadOne(name, bytes, batchId)
+            // Once begun, a file must be committed or Steam keeps it locked, so
+            // leaving the screen or a timeout may only stop us between files.
+            for ((name, bytes) in files) withContext(NonCancellable) { uploadOne(name, bytes, batchId) }
             ok = true
         } finally {
-            runCatching {
-                cloud.completeAppUploadBatch(appId, batchId, if (ok) EResult.OK else EResult.Fail).await()
+            withContext(NonCancellable) {
+                runCatching {
+                    withTimeout(15_000) {
+                        cloud.completeAppUploadBatch(appId, batchId, if (ok) EResult.OK else EResult.Fail).await()
+                    }
+                }
             }
         }
 
@@ -338,6 +359,8 @@ object CloudSaves {
                 .setUploadBatchId(batchId)
                 .build()
         ).await()
+        // Steam already holds these exact bytes. upload() checks that it lists them.
+        if (begun.result == EResult.DuplicateRequest) return
         requireOk("start uploading $name", begun.result)
         val info = FileUploadInfo(begun.body)
         // Steam already holds these exact bytes: nothing to send or commit.
@@ -383,10 +406,16 @@ object CloudSaves {
         }
     }
 
+    /** Runs [block] when no sync is under way, so a disconnect can't cut off an upload. */
+    suspend fun whenIdle(block: suspend () -> Unit) = mutex.withLock { block() }
+
     private fun rawCloud(): Cloud = SteamSession.requireClient()
         .getHandler(SteamUnifiedMessages::class.java)!!.createService(Cloud::class.java)
 
     private fun requireOk(what: String, result: EResult) {
+        if (result == EResult.Busy) throw SteamException(
+            "Steam has temporarily locked this file, probably after an unfinished upload. " +
+                "Wait 30 minutes without syncing, then try again. (could not $what: Busy)", result)
         if (result != EResult.OK) throw SteamException("Steam refused to $what: $result", result)
     }
 
