@@ -38,10 +38,28 @@ jobs:
         echo "BALATRO_SIGNING_PROPERTIES=$RUNNER_TEMP/signing.properties" >> "$GITHUB_ENV"
     # Keep one debug key across builds so new versions install over old ones.
     - name: Reuse debug key
-      uses: actions/cache@v4
+      id: debugkey
+      uses: actions/cache/restore@v4
       with:
-        path: ~/.android/debug.keystore
-        key: syncfix-debug-keystore-v1
+        path: debugkey
+        key: syncfix-debug-keystore-v2
+    - name: Create debug key
+      if: steps.debugkey.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p debugkey
+        keytool -genkeypair -keystore debugkey/debug.keystore -storepass android -keypass android \
+          -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Balatro Royale Fix"
+    - name: Save debug key
+      if: steps.debugkey.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: debugkey
+        key: syncfix-debug-keystore-v2
+    - name: Use debug key
+      run: |
+        printf 'storeFile=%s\nstorePassword=android\nkeyAlias=androiddebugkey\nkeyPassword=android\n' \
+          "$GITHUB_WORKSPACE/debugkey/debug.keystore" > "$RUNNER_TEMP/fix-signing.properties"
+        echo "BALATRO_SIGNING_PROPERTIES=$RUNNER_TEMP/fix-signing.properties" >> "$GITHUB_ENV"
     - name: Build
       run: bash ./gradlew :app:assembleNormalNoRecordDebug
     - name: Upload APK
